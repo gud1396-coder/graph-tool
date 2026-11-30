@@ -282,7 +282,8 @@ export function drawAxes(ctx, vp, axis, marks = []) {
     ctx.moveTo(sx, originY - tick);
     ctx.lineTo(sx, originY + tick);
     ctx.stroke();
-    ctx.fillText(m.text, sx, originY + tick + gap);
+    const at = markTextAt(vp, axis, m);
+    ctx.fillText(m.text, at.x, at.y);
   }
 
   ctx.textAlign = 'right';
@@ -304,7 +305,8 @@ export function drawAxes(ctx, vp, axis, marks = []) {
     ctx.moveTo(originX - tick, sy);
     ctx.lineTo(originX + tick, sy);
     ctx.stroke();
-    ctx.fillText(m.text, originX - tick - gap, sy);
+    const at = markTextAt(vp, axis, m);
+    ctx.fillText(m.text, at.x, at.y);
   }
 
   // 화살촉은 양의 방향 끝에만 붙인다.
@@ -348,15 +350,55 @@ export function yLabelOverflow(ctx, vp, axis, marks = []) {
   for (const y of ticksFor(vp.view.ymin, vp.view.ymax, stepY)) {
     if (Math.abs(y) > 1e-9 && !markAt(y)) texts.push(tickLabel(y, stepY, symbolY, axis.tickMode));
   }
+  // 왼쪽으로 옮긴 축 기호는 그만큼 더 넓게 센다.
+  const shifted = [];
   for (const m of marks) {
-    if (m.axis === 'y' && m.value >= vp.view.ymin - 1e-9 && m.value <= vp.view.ymax + 1e-9) texts.push(m.text);
+    if (m.axis === 'y' && m.value >= vp.view.ymin - 1e-9 && m.value <= vp.view.ymax + 1e-9) {
+      shifted.push({ text: m.text, extra: Math.max(0, -(m.dx ?? 0)) * s });
+    }
   }
 
   ctx.save();
   ctx.font = MATH_FONT(axis.fontSize);
-  const widest = Math.max(0, ...texts.map((t) => ctx.measureText(t).width));
+  const widest = Math.max(
+    0,
+    ...texts.map((t) => ctx.measureText(t).width),
+    ...shifted.map((m) => ctx.measureText(m.text).width + m.extra),
+  );
   ctx.restore();
   return Math.max(0, widest - (right - 2 * s));
+}
+
+// 축 기호 글자의 기준점. x 축은 가운데·위 맞춤, y 축은 오른쪽·가운데 맞춤(drawAxes 와 같다).
+// m.dx, m.dy 는 사용자가 끌어 옮긴 양(1배 px)이다.
+function markTextAt(vp, axis, m) {
+  const { plot } = vp;
+  const s = axis.lineScale ?? 1;
+  const reach = (TICK_HALF + 3) * s;
+  const shiftX = (m.dx ?? 0) * s;
+  const shiftY = (m.dy ?? 0) * s;
+  if (m.axis === 'x') {
+    const originY = Math.max(plot.top, Math.min(vp.y2s(0), plot.bottom));
+    return { x: vp.x2s(m.value) + shiftX, y: originY + reach + shiftY };
+  }
+  const originX = Math.max(plot.left, Math.min(vp.x2s(0), plot.right));
+  return { x: originX - reach + shiftX, y: vp.y2s(m.value) + shiftY };
+}
+
+// 축 기호 글자 상자(screen). 끌어 옮길 때 잡는 판정에 쓴다.
+export function markLabelBoxes(ctx, vp, axis, marks) {
+  ctx.save();
+  ctx.font = MATH_FONT(axis.fontSize);
+  const boxes = marks.map((m) => {
+    const { x, y } = markTextAt(vp, axis, m);
+    const width = ctx.measureText(m.text).width;
+    const h = axis.fontSize;
+    return m.axis === 'x'
+      ? { id: m.id, x: x - width / 2, right: x + width / 2, top: y, bottom: y + h }
+      : { id: m.id, x: x - width, right: x, top: y - h / 2, bottom: y + h / 2 };
+  });
+  ctx.restore();
+  return boxes;
 }
 
 export const DEFAULT_CURVE_STYLE = { color: '#000', width: 2, dash: null };

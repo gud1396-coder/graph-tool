@@ -3,7 +3,7 @@ import { makeViewport } from './view.js';
 import { sampleCurve } from './sample.js';
 import {
   clearCanvas, drawGrid, drawAxes, drawCurve, drawCurveLabels, drawEndpoints, DEFAULT_AXIS,
-  yLabelOverflow, tickSteps,
+  yLabelOverflow, tickSteps, markLabelBoxes,
 } from './render.js';
 import { renderToCanvas, downloadPng, downloadBlob, copyCanvasToClipboard } from './export.js';
 import {
@@ -21,6 +21,7 @@ import { PALETTE, insertSnippet, nextSlot } from './palette.js';
 import {
   snapPoint, straighten, makeGuide, guidesToAxes, hitTest, collectMarks,
   drawAnnots, drawPreview, makePoint, handleAt, moveHandle,
+  pointLabelBox, setLabelOffset, labelShift,
 } from './annot.js';
 import { makeHistory } from './history.js';
 
@@ -461,9 +462,70 @@ function snapAt(event) {
 // 되돌리기 기록도 놓을 때 한 번 남긴다.
 let drag = null;
 
+// ---------- 글자 끌어 옮기기 (점 이름·축 기호) ----------
+// 글자를 잡으면 점·보조선 끝보다 먼저 잡는다. 두 번 누르면 기본 자리로 돌아간다.
+const LABEL_GRAB_PX = 3;
+
+function labelAt(sx, sy) {
+  if (!screen.vp1) return null;
+  measureCtx ??= document.createElement('canvas').getContext('2d');
+  const inside = (b) => b && sx >= b.x - LABEL_GRAB_PX && sx <= b.right + LABEL_GRAB_PX
+    && sy >= b.top - LABEL_GRAB_PX && sy <= b.bottom + LABEL_GRAB_PX;
+  for (let i = state.annots.length - 1; i >= 0; i -= 1) {
+    const a = state.annots[i];
+    if (a.type === 'point' && inside(pointLabelBox(measureCtx, screen.vp1, a, 1))) {
+      return { kind: 'point', id: a.id, offset: labelShift(a.labelOffset) };
+    }
+  }
+  const axis = { ...state.axis, fontSize: DEFAULT_AXIS.fontSize, lineScale: 1 };
+  const marks = collectMarks(state.annots);
+  const box = markLabelBoxes(measureCtx, screen.vp1, axis, marks).find(inside);
+  if (!box) return null;
+  const mark = marks.find((m) => m.id === box.id);
+  return { kind: 'mark', id: box.id, offset: { dx: mark.dx, dy: mark.dy } };
+}
+
+// 축 기호는 곡선 층에 그린다. 끄는 동안 프레임마다 한 번만 다시 그린다(곡선은 캐시를 쓴다).
+let renderQueued = false;
+function renderSoon() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    render();
+  });
+}
+
+function dragLabelTo(event) {
+  const { sx, sy } = pointerPos(event);
+  const offset = {
+    dx: Math.round((drag.offset.dx + sx - drag.start.sx) * 2) / 2,
+    dy: Math.round((drag.offset.dy + sy - drag.start.sy) * 2) / 2,
+  };
+  state.annots = setLabelOffset(drag.before, drag.id, drag.kind, offset);
+  drag.moved = true;
+  if (drag.kind === 'mark') renderSoon();
+  else drawAnnotLayer();
+}
+
+function onLabelDoubleClick(event) {
+  if (ui.tool !== 'select') return;
+  const { sx, sy } = pointerPos(event);
+  const label = labelAt(sx, sy);
+  if (!label || (label.offset.dx === 0 && label.offset.dy === 0)) return;
+  commitAnnots(setLabelOffset(state.annots, label.id, label.kind, null));
+}
+
 function onPointerDown(event) {
   if (ui.tool !== 'select' || !screen.vp1 || event.button !== 0) return;
   const { sx, sy } = pointerPos(event);
+  const label = labelAt(sx, sy);
+  if (label) {
+    drag = { ...label, label: true, start: { sx, sy }, before: state.annots, moved: false };
+    el('annotLayer').setPointerCapture(event.pointerId);
+    el('annotLayer').classList.add('dragging');
+    return;
+  }
   const handle = handleAt(state.annots, screen.vp1, sx, sy);
   if (!handle) return;
   drag = { ...handle, before: state.annots, moved: false };
@@ -500,12 +562,14 @@ function onPointerUp(event) {
 
 function onPointerMove(event) {
   if (drag) {
-    dragTo(event);
+    if (drag.label) dragLabelTo(event);
+    else dragTo(event);
     return;
   }
   if (ui.tool === 'select' && screen.vp1) {
     const { sx, sy } = pointerPos(event);
-    el('annotLayer').classList.toggle('grabbable', Boolean(handleAt(state.annots, screen.vp1, sx, sy)));
+    const grabbable = Boolean(labelAt(sx, sy) || handleAt(state.annots, screen.vp1, sx, sy));
+    el('annotLayer').classList.toggle('grabbable', grabbable);
     return;
   }
   if (ui.tool === 'select' || !screen.vp1) return;
@@ -1177,6 +1241,7 @@ function attach() {
   layer.addEventListener('pointermove', onPointerMove);
   layer.addEventListener('pointerleave', onPointerLeave);
   layer.addEventListener('click', onCanvasClick);
+  layer.addEventListener('dblclick', onLabelDoubleClick);
   document.addEventListener('keydown', onKeyDown);
 
   el('fileNew').addEventListener('click', newGraph);

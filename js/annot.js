@@ -202,7 +202,7 @@ function retarget(annot, p) {
   const foot = annot.mark.axis === 'x' ? { x: p.x, y: 0 } : { x: 0, y: p.y };
   const moved = makeGuide(annot.id, p, foot);
   if (!moved || !moved.mark || moved.mark.axis !== annot.mark.axis) return null;
-  return { ...annot, pts: moved.pts, mark: { ...moved.mark, text: annot.mark.text } };
+  return { ...annot, pts: moved.pts, mark: { ...moved.mark, text: annot.mark.text, ...offsetOf(annot.mark) } };
 }
 
 const samePoint = (a, b) => a.x === b.x && a.y === b.y;
@@ -233,6 +233,25 @@ export function moveHandle(annots, id, index, p, vp) {
   return annots.map((a) => (a.id === id ? { ...a, pts: moved.pts, mark: moved.mark } : a));
 }
 
+// ---------- 글자 옮기기 ----------
+// 점 이름(annot.labelOffset)과 축 기호(annot.mark.offset)는 기본 자리에서 얼마나 옮겼는지를
+// 1배 기준 px 로 저장한다. world 로 저장하면 보이는 범위를 바꿀 때 글자가 점에서 멀어지거나
+// 붙어 버린다. 점·보조선 자체의 자리는 지금처럼 world 다.
+
+const isOffset = (o) => o !== null && typeof o === 'object'
+  && Number.isFinite(o.dx) && Number.isFinite(o.dy);
+
+// { offset } 을 펼쳐 넣을 때 쓴다. 없거나 0 이면 아무 필드도 만들지 않는다.
+function offsetOf(holder) {
+  const o = holder?.offset;
+  return isOffset(o) && (o.dx !== 0 || o.dy !== 0) ? { offset: { dx: o.dx, dy: o.dy } } : {};
+}
+
+export function labelShift(o) {
+  return isOffset(o) ? o : { dx: 0, dy: 0 };
+}
+
+// 축 기호. 같은 축·값에는 먼저 기호를 넣은 보조선 것 하나만 쓴다. id 는 글자를 끌 때 쓴다.
 export function collectMarks(annots) {
   const out = [];
   for (const annot of annots) {
@@ -240,9 +259,24 @@ export function collectMarks(annots) {
     if (!text) continue;
     const { axis, value } = annot.mark;
     if (out.some((m) => m.axis === axis && m.value === value)) continue;
-    out.push({ axis, value, text });
+    const { dx, dy } = labelShift(annot.mark.offset);
+    out.push({ axis, value, text, id: annot.id, dx, dy });
   }
   return out;
+}
+
+// 점 이름 / 축 기호의 옮긴 양을 바꾼 새 배열. offset 이 null 이면 기본 자리로 되돌린다.
+export function setLabelOffset(annots, id, kind, offset) {
+  const clean = offset && (offset.dx !== 0 || offset.dy !== 0) ? { dx: offset.dx, dy: offset.dy } : null;
+  return annots.map((a) => {
+    if (a.id !== id) return a;
+    if (kind === 'point') {
+      const { labelOffset, ...rest } = a;
+      return clean ? { ...rest, labelOffset: clean } : rest;
+    }
+    const { offset: old, ...mark } = a.mark;
+    return { ...a, mark: clean ? { ...mark, offset: clean } : mark };
+  });
 }
 
 // 화면에서 고르거나 가리킨 선, 미리보기에 쓰는 색. 내보내는 그림에는 나오지 않는다.
@@ -257,6 +291,23 @@ function clipToPlot(ctx, vp) {
 
 const POINT_FONT = (size) => `italic ${size}px "Times New Roman", "Nanum Myeongjo", serif`;
 const POINT_FONT_SIZE = 15;
+
+// 점 이름 글자 상자(screen). 그리기와 끌기 판정이 같은 값을 쓴다. 이름이 없으면 null.
+export function pointLabelBox(ctx, vp, annot, lineScale = 1) {
+  const name = (annot.text ?? '').trim();
+  if (!name) return null;
+  const [p] = annot.pts;
+  const r = POINT_RADIUS * lineScale;
+  const { dx, dy } = labelShift(annot.labelOffset);
+  ctx.save();
+  ctx.font = POINT_FONT(POINT_FONT_SIZE * lineScale);
+  const width = ctx.measureText(name).width;
+  ctx.restore();
+  const x = vp.x2s(p.x) + r + 2 * lineScale + dx * lineScale;
+  const bottom = vp.y2s(p.y) - r - 1 * lineScale + dy * lineScale;
+  const height = POINT_FONT_SIZE * lineScale;
+  return { name, x, right: x + width, top: bottom - height, bottom };
+}
 
 // 빈 점의 속은 배경으로 채운다. 투명 배경이면 지운다(내보낼 때). 화면의 주석 층은
 // 곡선 층 위에 겹쳐 있으므로 호출하는 쪽이 'white' 를 넘긴다.
@@ -286,13 +337,13 @@ function drawPoint(ctx, vp, annot, color, lineScale, background) {
     ctx.strokeStyle = color;
     ctx.stroke();
   }
-  const name = (annot.text ?? '').trim();
-  if (name) {
+  const box = pointLabelBox(ctx, vp, annot, lineScale);
+  if (box) {
     ctx.fillStyle = color;
     ctx.font = POINT_FONT(POINT_FONT_SIZE * lineScale);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(name, sx + r + 2 * lineScale, sy - r - 1 * lineScale);
+    ctx.fillText(box.name, box.x, box.bottom);
   }
 }
 
